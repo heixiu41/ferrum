@@ -1,0 +1,8 @@
+# 编译产物放到 D 盘 —— C 盘只剩 20 GB,一个 Rust 推理项目的 target/ 很容易吃掉 5-10 GB。
+[build]
+target-dir = "D:/rust-target"
+
+# 里程碑 6(性能优化)时把下面两行取消注释,让编译器针对你的 CPU 生成 AVX2/FMA 指令。
+# 注意:打开后二进制就不能拿到别的机器上跑了。
+# [target.x86_64-pc-windows-msvc]
+# rustflags = ["-C", "target-cpu=native"]

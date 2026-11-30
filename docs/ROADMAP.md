@@ -1,0 +1,159 @@
+# 开发路线图
+
+每个里程碑都是**可验证的**,做完一个就 `git commit` 一次。不要跳步 ——
+LLM 推理的 bug 不会报错,只会让输出变成乱码,没有里程碑切分你根本定位不到。
+
+---
+
+## M0 — 环境与骨架 ✅ 已完成
+
+- [x] MSVC Build Tools(`D:\BuildTools2022`)
+- [x] rustup + stable-x86_64-pc-windows-msvc
+- [x] 项目骨架、模块划分、单元测试框架
+- [x] `ferrum doctor` 可运行
+
+**验收**:`cargo run --release -- doctor` 打印出 AVX2=true。
+
+---
+
+## M1 — GGUF 解析(1–2 天)
+
+目标:`ferrum info model.gguf` 能打印出全部超参和 300 来个张量名。
+
+- [ ] `GgufFile::open`:读 magic / version / 两个 count
+- [ ] metadata KV 循环(13 种类型 + 嵌套 ARRAY)
+- [ ] tensor info 循环
+- [ ] `general.alignment` 对齐处理
+- [ ] 防御:count 与剩余字节数校验
+
+**验收**:对 Qwen3-0.6B 打印出 `qwen3.block_count = 28`、`qwen3.attention.head_count = 16`,
+且 `tensors.len()` 和 llama.cpp 报的数量一致。
+
+**卡住时**:`docs/GGUF.md` 有完整的字段表;用 `xxd model.gguf | head -40` 对着看。
+
+---
+
+## M2 — 反量化(2–3 天)
+
+- [ ] `dequantize_row` 支持 Q8_0(最简单,先做)
+- [ ] 支持 Q4_K(6-bit scale 解包是最难的一段)
+- [ ] 支持 Q6_K
+- [ ] 单元测试:反量化结果和 Python `gguf-py` 逐元素对拍,误差 < 1e-6
+
+**验收**:随便取 `blk.0.attn_q.weight` 的前 256 个值,和 Python 算的完全一致。
+
+> ⚠️ 这一步不做好,后面所有数值都是错的,而且**不会报错**。必须有对拍。
+
+---
+
+## M3 — 分词器(2–3 天)
+
+- [ ] 从 `tokenizer.ggml.tokens` / `merges` 重建词表
+- [ ] `encode`:预切分 → byte-level BPE 合并
+- [ ] `decode`:拼字节 → UTF-8
+- [ ] 往返测试:`decode(encode("你好,世界 123")) == "你好,世界 123"`
+
+**验收**:`encode("Hello")` 得到的 id 和 transformers 的 `tokenizer("Hello")` 完全一致。
+中文也要测。
+
+---
+
+## M4 — Forward 跑通(3–5 天)★ 最关键的里程碑
+
+先做**单 token、无 KV cache、batch=1**,慢无所谓。
+
+- [ ] `matvec` 朴素实现
+- [ ] `rms_norm` / `silu` / `softmax`
+- [ ] `rope_inplace`(注意 Qwen3 是相邻配对 + theta=1e6)
+- [ ] `attention_decode`
+- [ ] `Model::forward` 单层 → 28 层
+- [ ] **QK-norm**(`attn_q_norm` / `attn_k_norm`),漏了就全错
+- [ ] tie embedding 处理
+
+**验收(唯一标准)**:同一个 prompt,你的 logits 和 HuggingFace transformers 的输出
+- top-1 token id 完全一致
+- `max(|Δlogits|) < 1e-3`
+
+对不上怎么办:从 embedding 开始,逐层 dump 中间向量和 PyTorch 比,
+第一个出错的层就是 bug 所在。99% 的情况是 RoPE 配对方式或 QK-norm。
+
+---
+
+## M5 — 采样 + KV cache,能说人话(2–3 天)
+
+- [ ] KV cache 写入/读取
+- [ ] `forward` 支持多 token(至少逐 token)
+- [ ] `sampler`:先 greedy,再 top-k/top-p
+- [ ] EOS 停止、最大长度截断
+- [ ] `Engine::generate` 串起来
+
+**验收**:`ferrum run model.gguf -p "你好"` 输出通顺中文。
+
+**里程碑达成后的目标**:0.6B Q4_K 在 32 线程 CPU 上 ≥ 3 tok/s(朴素实现)。
+
+---
+
+## M6 — CPU 性能优化(1–2 周)
+
+按收益排序,一条条上,每步都 benchmark:
+
+- [ ] `matvec` 用 rayon 按行并行 → 预期 8–10x
+- [ ] AVX2 + FMA 手写内积 → 预期再 2–3x
+- [ ] 4 个累加器交错,打满 FMA 吞吐
+- [ ] Q4_K 边解边乘(不要先反量化到临时 buffer)→ 内存流量降 7 倍
+- [ ] mmap + `madvise`(Windows 用 `PrefetchVirtualMemory`)
+- [ ] 预计算 RoPE cos/sin 表
+- [ ] `.cargo/config.toml` 打开 `target-cpu=native`
+
+**验收**:0.6B Q4_K ≥ 25 tok/s;14B Q4_K ≥ 5 tok/s。
+（理论上限 = 内存带宽 / 权重体积,先算出来再优化,别蛮干。）
+
+---
+
+## M7 — HTTP 服务(3–5 天)
+
+- [ ] axum + tokio
+- [ ] `POST /v1/chat/completions`,OpenAI 兼容
+- [ ] SSE 流式输出
+- [ ] 优雅处理"半个汉字"的流式边界
+
+**验收**:`curl` 能用,并且能被 Cherry Studio / Open WebUI 直接接上。
+
+---
+
+## M8 — CUDA 后端(2–4 周)
+
+- [ ] `cudarc` 接入,设备内存分配
+- [ ] f16 GEMV kernel(Turing **没有 bf16**,必须 f16)
+- [ ] `dp4a` 做 INT8 量化矩阵乘
+- [ ] KV cache 放显存
+- [ ] kernel 融合:rmsnorm+matvec、silu+mul
+- [ ] CUDA Graph 消除 launch 开销
+
+**验收**:0.6B 在 2080 Ti 上 ≥ 200 tok/s;14B Q4 能跑起来。
+
+**卡住时**:先写一个"把数据拷到 GPU 再原样拷回"的 kernel 验证链路,
+再逐个替换算子。别一上来就写 flash attention。
+
+---
+
+## M9 — 进阶(可选)
+
+- 连续批处理(continuous batching)
+- PagedAttention(块式 KV cache)
+- 投机解码(小模型 draft + 大模型 verify)
+- 多模型热切换
+- 结构化输出(JSON schema 约束采样)
+
+---
+
+## 时间预期
+
+| 阶段 | 累计 |
+|---|---|
+| M1–M5(能跑出通顺中文) | 2–3 周(每天 3 小时) |
+| M6(CPU 够快) | +1–2 周 |
+| M7(能当服务用) | +1 周 |
+| M8(CUDA) | +1 个月 |
+
+真正的难点不是写代码,是**M4 的对拍**。留足时间。

@@ -1,0 +1,9 @@
+/target
+/models
+*.gguf
+*.safetensors
+*.bin
+/scratch
+.vscode/
+.idea/
+*.pdb
