@@ -29,7 +29,7 @@ GGUF 格式速查:**[docs/GGUF.md](docs/GGUF.md)**
 # 1. 环境自检(不需要模型,现在就能跑)
 cargo run --release -- doctor
 
-# 2. 下载一个 400 MB 的小模型
+# 2. 模型已经下好了(378 MB,魔数已校验);换一个的话用这个脚本
 .\scripts\fetch-model.ps1
 
 # 3. 看看 GGUF 里有什么(M1 做完后可用)
@@ -38,6 +38,8 @@ cargo run --release -- info models\Qwen3-0.6B-Q4_K_M.gguf
 # 4. 生成(M5 做完后可用)
 cargo run --release -- run models\Qwen3-0.6B-Q4_K_M.gguf -p "你好"
 ```
+
+模型已经下到 `models\Qwen3-0.6B-Q4_K_M.gguf`(实际链接到 `D:\models\`,不占 C 盘)。
 
 `cargo` 不在 PATH 里的话,开新终端即可,或者:
 
@@ -82,8 +84,31 @@ docs/
   GGUF.md        格式速查表
   ARCHITECTURE.md 前向数学、精度策略、性能模型
 scripts/
-  fetch-model.ps1 下载模型
+  fetch-model.ps1 下载模型(ModelScope 源,~8 MB/s)
+  gguf_dump.py    独立 GGUF 解析器 —— M1 的对拍基准
+  reference.py    transformers 参考实现 —— M4 的对拍基准
 ```
+
+---
+
+## 两个对拍工具(M1 / M4 会天天用)
+
+```powershell
+# M1:Python 解析结果必须和你的 Rust 解析结果逐条一致
+python scripts\gguf_dump.py models\Qwen3-0.6B-Q4_K_M.gguf --tensors
+
+# M4:导出 PyTorch 的 logits,和你的 Rust logits 比
+pip install torch --index-url https://download.pytorch.org/whl/cpu
+pip install transformers -i https://pypi.tuna.tsinghua.edu.cn/simple
+python scripts\reference.py --prompt "你好" --out ref.json
+```
+
+已经用 `gguf_dump.py` 实测过这个模型,确认的事实:
+
+- 310 个张量,权重 0.39 GB,32 条 metadata
+- `attn_q.weight` 是 `[2048, 1024]`,`attn_output.weight` 是 `[1024, 2048]`
+- **没有 `output.weight`** → tie embedding
+- 同一次 Q4_K_M 量化里混了两种 dtype:embedding / `attn_v` / `ffn_down` 是 Q6_K
 
 ---
 

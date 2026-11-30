@@ -117,36 +117,45 @@ qwen3.attention.layer_norm_rms_epsilon       = 1e-6
 qwen3.rope.freq_base                         = 1000000.0
 
 tokenizer.ggml.model                         = "gpt2"
-tokenizer.ggml.tokens                        = [string; 151936]   ← 很大
-tokenizer.ggml.merges                        = [string; ~150k]    ← 很大
+tokenizer.ggml.pre                           = "qwen2"             ← 预切分规则
+tokenizer.ggml.tokens                        = [string; 151936]    ← 很大
+tokenizer.ggml.merges                        = [string; 151387]    ← 很大
 tokenizer.ggml.token_type                    = [i32; 151936]
 tokenizer.ggml.bos_token_id                  = 151643
 tokenizer.ggml.eos_token_id                  = 151645
+tokenizer.ggml.padding_token_id              = 151654
 tokenizer.ggml.add_bos_token                 = false
 tokenizer.chat_template                      = "..."
 ```
 
-## 7. 张量名单(Qwen3-0.6B,共 28 层 × 11 + 2)
+## 7. 张量名单(Qwen3-0.6B Q4_K_M,共 310 个,0.39 GB)
+
+下面的形状是**习惯顺序**(`TensorInfo::shape()` 翻转之后),不是 GGUF 里的 ne 顺序。
 
 ```
-token_embd.weight                  [151936, 1024]   或 [1024, 151936] 视 dims 顺序
-output_norm.weight                 [1024]
-output.weight                      [151936, 1024]   ← tie 的模型**没有**这个
-blk.{i}.attn_norm.weight           [1024]
-blk.{i}.attn_q.weight              [1024, 1024]     (16*128 x 1024)
-blk.{i}.attn_k.weight              [1024,  1024]?   实际是 [1024, 1024] → 算了,看 dims
-blk.{i}.attn_v.weight              [1024, 1024]
-blk.{i}.attn_output.weight         [1024, 1024]
-blk.{i}.attn_q_norm.weight         [128]            ← Qwen3 特有
-blk.{i}.attn_k_norm.weight         [128]            ← Qwen3 特有
-blk.{i}.ffn_norm.weight            [1024]
-blk.{i}.ffn_gate.weight            [3072, 1024]
-blk.{i}.ffn_up.weight              [3072, 1024]
-blk.{i}.ffn_down.weight            [1024, 3072]
+token_embd.weight                  Q6_K  [151936, 1024]   ← 一半的参数量在这
+output_norm.weight                 F32   [1024]
+blk.{i}.attn_norm.weight           F32   [1024]
+blk.{i}.attn_q.weight              Q4_K  [2048, 1024]     16 头 × 128
+blk.{i}.attn_q_norm.weight         F32   [128]            ← Qwen3 特有
+blk.{i}.attn_k.weight              Q4_K  [1024, 1024]     8 个 kv 头 × 128
+blk.{i}.attn_k_norm.weight         F32   [128]            ← Qwen3 特有
+blk.{i}.attn_v.weight              Q6_K  [1024, 1024]
+blk.{i}.attn_output.weight         Q4_K  [1024, 2048]     ← 注意 in=2048
+blk.{i}.ffn_norm.weight            F32   [1024]
+blk.{i}.ffn_gate.weight            Q4_K  [3072, 1024]
+blk.{i}.ffn_up.weight              Q4_K  [3072, 1024]
+blk.{i}.ffn_down.weight            Q6_K  [1024, 3072]
 ```
 
-> 以实际文件为准 —— 用 `ferrum info` 打出来对。tie embedding 时
-> `logits = token_embd · x`,不需要转置(因为 `token_embd` 是 `[vocab, hidden]`)。
+几个实测结论:
+
+- **没有 `output.weight`** → 这是 tie embedding 模型,`logits = token_embd · x`。
+- **同一次量化里 dtype 是混的**:`Q4_K_M` 的 embedding / `attn_v` / `ffn_down`
+  是 Q6_K,其余是 Q4_K。所以 kernel 必须按张量分别分派,不能假设全文件一种类型。
+- 所有 norm 权重都是 **F32**,不是 f16。
+- 28 层 × 11 个张量 + 2 = **310**。
+
 
 ## 8. 调试技巧
 
