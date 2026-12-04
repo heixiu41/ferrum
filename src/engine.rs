@@ -93,7 +93,7 @@ impl Engine {
         for _ in 0..opts.max_tokens {
             let next = sample(&logits, &opts.sampling, &generated);
 
-            if opts.stop_at_eos && Some(next) == self.tokenizer.eos_id {
+            if opts.stop_at_eos && self.tokenizer.stop_ids.contains(&next) {
                 break;
             }
             generated.push(next);

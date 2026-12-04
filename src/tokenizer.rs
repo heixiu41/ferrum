@@ -17,7 +17,7 @@
 
 use crate::error::{bail, Context, Result};
 use crate::gguf::GgufFile;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub type TokenId = u32;
 
@@ -31,6 +31,9 @@ pub struct Tokenizer {
     pub bos_id: Option<TokenId>,
     pub eos_id: Option<TokenId>,
     pub add_bos: bool,
+    /// 所有 CONTROL 类型 token(含 eos)。生成时命中任何一个都要停,
+    /// 否则模型会吐出 `<|im_end|>` 之后继续自言自语。
+    pub stop_ids: HashSet<TokenId>,
     /// γ 映射:字节 → 字符(GPT-2 的 bytes_to_unicode)。
     byte_encoder: [char; 256],
     /// 反向映射:字符 → 字节。
@@ -91,13 +94,32 @@ impl Tokenizer {
             }
         }
 
+        // CONTROL 类型(token_type == 3)全部作为停止符。
+        let mut stop_ids = HashSet::new();
+        if let Some(types) = g
+            .get("tokenizer.ggml.token_type")
+            .ok()
+            .and_then(|v| v.as_array())
+        {
+            for (id, t) in types.iter().enumerate() {
+                if t.as_u64() == Some(3) {
+                    stop_ids.insert(id as TokenId);
+                }
+            }
+        }
+        let eos_id = int_meta(g, "tokenizer.ggml.eos_token_id");
+        if let Some(eos) = eos_id {
+            stop_ids.insert(eos);
+        }
+
         Ok(Self {
             vocab,
             token_to_id,
             merges,
             bos_id: int_meta(g, "tokenizer.ggml.bos_token_id"),
-            eos_id: int_meta(g, "tokenizer.ggml.eos_token_id"),
+            eos_id,
             add_bos: bool_meta(g, "tokenizer.ggml.add_bos_token", false),
+            stop_ids,
             byte_encoder,
             byte_decoder,
         })
@@ -426,6 +448,8 @@ mod tests {
         assert_eq!(tok.vocab_size(), 151936);
         assert_eq!(tok.merges.len(), 151387);
         assert_eq!(tok.eos_id, Some(151645));
+        assert!(tok.stop_ids.contains(&151645), "eos 必须在 stop_ids 里");
+        assert!(tok.stop_ids.len() > 1, "应该还有其它 control token");
         // 空格这个 token 应该是单字节 0x20
         assert!(tok.token_to_id.contains_key(&b" "[..]));
     }
