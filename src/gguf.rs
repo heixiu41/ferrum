@@ -257,24 +257,256 @@ pub struct GgufFile {
     data_offset: usize,
 }
 
+// ---------------------------------------------------------------------------
+// 字节游标
+// ---------------------------------------------------------------------------
+
+/// 在内存字节片上顺序读取的游标。
+///
+/// 为什么自己写,不用 `std::io::Cursor<&[u8]> + Read`:
+///
+/// 1. 越界时要能说清"在哪个偏移、想读多少、还剩多少",而不是一个笼统的
+///    `UnexpectedEof`;
+/// 2. 要能直接返回 `&'a [u8]` 切片(张量数据用),`Read` 必须先拷进 `Vec`;
+/// 3. 需要 `remaining()` —— 这是解析二进制格式最重要的防御武器。
+struct Cursor<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+/// 批量生成 `u8/u16/u32/f32/...` 的读取方法。
+/// Rust 没有函数重载,8 个几乎一样的函数用宏消除重复。
+macro_rules! le_reader {
+    ($name:ident, $ty:ty) => {
+        fn $name(&mut self) -> Result<$ty> {
+            const N: usize = std::mem::size_of::<$ty>();
+            let bytes: [u8; N] = self.take(N)?.try_into().expect("take 已校验长度");
+            Ok(<$ty>::from_le_bytes(bytes))
+        }
+    };
+}
+
+impl<'a> Cursor<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    fn position(&self) -> usize {
+        self.pos
+    }
+
+    fn remaining(&self) -> usize {
+        self.buf.len() - self.pos
+    }
+
+    /// 取 `n` 个字节并前移游标。越界返回**错误**而不是 panic:
+    /// 输入文件可能是坏的,库代码不该让调用方的进程崩掉。
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        if n > self.remaining() {
+            bail!(
+                "GGUF 数据提前结束:偏移 {} 处想读 {} 字节,只剩 {}",
+                self.pos,
+                n,
+                self.remaining()
+            );
+        }
+        let out = &self.buf[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(out)
+    }
+
+    le_reader!(u8, u8);
+    le_reader!(i8, i8);
+    le_reader!(u16, u16);
+    le_reader!(i16, i16);
+    le_reader!(u32, u32);
+    le_reader!(i32, i32);
+    le_reader!(u64, u64);
+    le_reader!(i64, i64);
+    le_reader!(f32, f32);
+    le_reader!(f64, f64);
+
+    fn bool(&mut self) -> Result<bool> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            other => bail!("非法 bool 值 {other}"),
+        }
+    }
+
+    /// `u64 长度 + UTF-8 字节`,没有结尾的 `\0`。
+    fn string(&mut self) -> Result<String> {
+        let n = self.u64()? as usize;
+        if n > self.remaining() {
+            bail!("字符串长度 {n} 超过剩余字节 {}", self.remaining());
+        }
+        let bytes = self.take(n)?;
+        Ok(std::str::from_utf8(bytes)
+            .context("字符串不是合法 UTF-8")?
+            .to_string())
+    }
+
+    /// 按 tag 读一个 metadata 值。数组可以嵌套,用 `depth` 防止恶意文件爆栈。
+    fn value(&mut self, tag: u32, depth: usize) -> Result<MetaValue> {
+        if depth > 8 {
+            bail!("metadata 数组嵌套过深");
+        }
+        Ok(match tag {
+            0 => MetaValue::U8(self.u8()?),
+            1 => MetaValue::I8(self.i8()?),
+            2 => MetaValue::U16(self.u16()?),
+            3 => MetaValue::I16(self.i16()?),
+            4 => MetaValue::U32(self.u32()?),
+            5 => MetaValue::I32(self.i32()?),
+            6 => MetaValue::F32(self.f32()?),
+            7 => MetaValue::Bool(self.bool()?),
+            8 => MetaValue::String(self.string()?),
+            9 => {
+                let elem_tag = self.u32()?;
+                let count = self.u64()?;
+                // 防御:先按"每个元素至少占几字节"估算,再决定要不要分配。
+                // 否则一个损坏的 count 就能让我们 new 一个几十 GB 的 Vec。
+                let min = min_elem_bytes(elem_tag)?;
+                if (count as u64).saturating_mul(min) > self.remaining() as u64 {
+                    bail!(
+                        "数组长度 {count} 与剩余字节 {} 不匹配",
+                        self.remaining()
+                    );
+                }
+                let mut items = Vec::with_capacity(count as usize);
+                for _ in 0..count {
+                    items.push(self.value(elem_tag, depth + 1)?);
+                }
+                MetaValue::Array(items)
+            }
+            10 => MetaValue::U64(self.u64()?),
+            11 => MetaValue::I64(self.i64()?),
+            12 => MetaValue::F64(self.f64()?),
+            other => bail!("未知的 metadata 类型 tag {other}"),
+        })
+    }
+}
+
+/// 某类型在文件里**最少**占多少字节(字符串的 u64 长度算 8,嵌套数组算 12)。
+fn min_elem_bytes(tag: u32) -> Result<u64> {
+    Ok(match tag {
+        0 | 1 | 7 => 1,   // u8 / i8 / bool
+        2 | 3 => 2,       // u16 / i16
+        4 | 5 | 6 => 4,   // u32 / i32 / f32
+        8 => 8,           // string 的 u64 长度
+        9 => 12,          // 数组头:u32 elem_tag + u64 count
+        10 | 11 | 12 => 8, // u64 / i64 / f64
+        other => bail!("未知的 metadata 类型 tag {other}"),
+    })
+}
+
 impl GgufFile {
-    /// # TODO(M1)
+    /// 打开并解析一个 GGUF 文件。
     ///
-    /// 1. `File::open` + `unsafe { Mmap::map(&file) }`(unsafe 是因为别的进程
-    ///    改文件会导致 UB;在这个项目里可以接受,但要写注释说明)。
-    /// 2. 用一个游标结构体包住 `&[u8]`,提供 `read_u32/read_u64/read_string`。
-    ///    建议自己写 `struct Cursor<'a> { buf: &'a [u8], pos: usize }`,
-    ///    比 `std::io::Cursor` + `Read` 更顺手。
-    /// 3. 读 magic / version / 两个 count。
-    /// 4. 循环 `metadata_kv_count` 次读 KV,存进 HashMap。
-    /// 5. 循环 `tensor_count` 次读 TensorInfo。
-    /// 6. 读 `general.alignment`(没有就用 32),把 `data_offset` 向上取整到 alignment。
-    ///
-    /// 防御性检查:每个 count 都要和剩余字节数比对,防止损坏文件让我们分配
-    /// 一个 10^12 大小的 Vec 直接 OOM。
+    /// 顺序就是文件布局顺序:header → metadata → tensor 目录 → 对齐。
+    /// 解析完立刻对每个张量做一次越界校验,把"文件损坏"和"代码写错"
+    /// 这两类问题在加载阶段就分开 —— 推理到第 20 层才发现越界是最难受的。
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let _ = path.as_ref();
-        todo!("M1: 实现 GGUF 解析,先读 magic/version/count,再读 metadata 和 tensor 目录")
+        let path = path.as_ref();
+        let file = std::fs::File::open(path)
+            .with_context(|| format!("打不开文件 {}", path.display()))?;
+        let file_len = file.metadata().context("读不到文件大小")?.len();
+
+        // SAFETY: 这里假定模型文件在推理期间不会被其他进程改写。
+        // mmap 的经典风险是文件被截断后访问会 SIGBUS;对本地只读的模型文件,
+        // llama.cpp 等实现同样接受这个权衡。换来的是 400 MB 权重零拷贝。
+        let mmap = unsafe { memmap2::Mmap::map(&file) }
+            .with_context(|| format!("mmap 失败 {}", path.display()))?;
+
+        let mut cur = Cursor::new(&mmap);
+
+        if cur.u32()? != MAGIC {
+            return Err(EngineError::NotGguf.into());
+        }
+        let version = GgufVersion::from_u32(cur.u32()?)?;
+        let tensor_count = cur.u64()?;
+        let kv_count = cur.u64()?;
+
+        // 防御:一条 metadata 至少 12 字节(空 key + tag),一条 tensor 至少 24 字节。
+        // 先按最小体积估算,避免损坏的 count 触发巨额分配。
+        if (kv_count as u64).saturating_mul(12) > file_len {
+            bail!("metadata 条数 {kv_count} 与文件大小 {file_len} 不匹配,文件可能损坏");
+        }
+        if (tensor_count as u64).saturating_mul(24) > file_len {
+            bail!("张量条数 {tensor_count} 与文件大小 {file_len} 不匹配,文件可能损坏");
+        }
+
+        let mut metadata = HashMap::with_capacity(kv_count as usize);
+        for _ in 0..kv_count {
+            let key = cur.string()?;
+            let tag = cur.u32()?;
+            let value = cur.value(tag, 0)?;
+            metadata.insert(key, value);
+        }
+
+        let mut tensors = Vec::with_capacity(tensor_count as usize);
+        for _ in 0..tensor_count {
+            let name = cur.string()?;
+            let n_dims = cur.u32()?;
+            if n_dims == 0 || n_dims > 8 {
+                bail!("张量 {name} 的维度数 {n_dims} 不在 1..=8 内");
+            }
+            let mut dims = Vec::with_capacity(n_dims as usize);
+            for _ in 0..n_dims {
+                dims.push(cur.u64()?);
+            }
+            let ggml_type = GgmlType::from_u32(cur.u32()?);
+            let offset = cur.u64()?;
+            tensors.push(TensorInfo {
+                name,
+                dims,
+                ggml_type,
+                offset,
+            });
+        }
+
+        // alignment 在 metadata 里,缺省才是 32。
+        let alignment = metadata
+            .get("general.alignment")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(DEFAULT_ALIGNMENT);
+        if alignment == 0 || !alignment.is_power_of_two() {
+            bail!("general.alignment = {alignment} 不是 2 的幂");
+        }
+
+        // 张量数据区从"当前游标位置向上取整到 alignment"开始。
+        let data_offset = (cur.position() as u64).div_ceil(alignment) * alignment;
+        if data_offset > file_len {
+            bail!("张量数据区起点 {data_offset} 超过文件大小 {file_len}");
+        }
+
+        // 逐个校验:元素数必须是块大小的整数倍,且数据必须落在文件内。
+        for t in &tensors {
+            let n = t.nelements();
+            let block = t.ggml_type.block_size() as u64;
+            if n % block != 0 {
+                bail!(
+                    "张量 {} 的元素数 {n} 不是块大小 {block} 的整数倍",
+                    t.name
+                );
+            }
+            let end = data_offset + t.offset + t.nbytes();
+            if end > file_len {
+                bail!(
+                    "张量 {} 越界:结束于 {end},文件只有 {file_len} 字节",
+                    t.name
+                );
+            }
+        }
+
+        Ok(Self {
+            version,
+            metadata,
+            tensors,
+            alignment,
+            mmap,
+            data_offset: data_offset as usize,
+        })
     }
 
     /// 取一个必需的 metadata。
@@ -328,25 +560,53 @@ impl GgufFile {
     /// 打印人类可读的摘要,`ferrum info` 用它。
     pub fn summary(&self) -> String {
         let mut out = String::new();
-        out.push_str(&format!("GGUF 版本: {:?}\n", self.version));
-        out.push_str(&format!("对齐: {} 字节\n", self.alignment));
-        out.push_str(&format!("张量数量: {}\n", self.tensors.len()));
+        out.push_str(&format!("GGUF 版本  : {:?}\n", self.version));
+        out.push_str(&format!("对齐       : {} 字节\n", self.alignment));
+        out.push_str(&format!("数据区偏移 : {}\n", self.data_offset));
+        out.push_str(&format!("metadata   : {} 条\n", self.metadata.len()));
+        out.push_str(&format!("张量       : {} 个\n", self.tensors.len()));
         let total: u64 = self.tensors.iter().map(|t| t.nbytes()).sum();
-        out.push_str(&format!("权重总量: {:.2} GiB\n", total as f64 / 1e9));
+        out.push_str(&format!("权重总量   : {:.2} GB\n", total as f64 / 1e9));
+
         out.push_str("\n--- metadata ---\n");
-        let mut keys: Vec<_> = self.metadata.keys().collect();
+        let mut keys: Vec<&String> = self.metadata.keys().collect();
         keys.sort();
         for k in keys {
-            if k.starts_with("tokenizer.ggml.tokens")
-                || k.starts_with("tokenizer.ggml.merges")
-                || k.starts_with("tokenizer.ggml.scores")
-            {
-                out.push_str(&format!("{k}: <省略,内容太大>\n"));
-                continue;
-            }
-            out.push_str(&format!("{k} = {:?}\n", self.metadata[k]));
+            out.push_str(&format!("{k} = {}\n", preview_value(&self.metadata[k])));
         }
         out
+    }
+
+    /// 张量目录,`ferrum info --tensors` 用它。
+    pub fn tensor_table(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!(
+            "{:<32} {:<6} {:<24} {:>9}\n",
+            "name", "type", "shape", "MB"
+        ));
+        for t in &self.tensors {
+            out.push_str(&format!(
+                "{:<32} {:<6} {:<24} {:>9.2}\n",
+                t.name,
+                format!("{:?}", t.ggml_type),
+                format!("{:?}", t.shape()),
+                t.nbytes() as f64 / 1e6
+            ));
+        }
+        out
+    }
+}
+
+/// 值的单行预览:数组只报长度,长字符串只报开头。
+/// 否则 `tokenizer.ggml.tokens`(15 万个 token)会把终端刷爆。
+fn preview_value(v: &MetaValue) -> String {
+    match v {
+        MetaValue::Array(items) if items.len() > 8 => format!("[{} 项]", items.len()),
+        MetaValue::String(s) if s.chars().count() > 80 => {
+            let head: String = s.chars().take(60).collect();
+            format!("{head:?}... (共 {} 字符)", s.chars().count())
+        }
+        other => format!("{other:?}"),
     }
 }
 
@@ -375,5 +635,152 @@ mod tests {
         assert_eq!(info.shape(), vec![1024, 2048]);
         assert_eq!(info.nelements(), 2048 * 1024);
         assert_eq!(info.nbytes(), (2048 * 1024 / 256 * 144) as u64);
+    }
+
+    // ------------------------------------------------------------------
+    // 手工构造一个最小 GGUF 文件。
+    // 能从"写"这一侧理解格式,比只读代码快得多。
+    // ------------------------------------------------------------------
+
+    fn push_u32(b: &mut Vec<u8>, x: u32) {
+        b.extend_from_slice(&x.to_le_bytes());
+    }
+
+    fn push_u64(b: &mut Vec<u8>, x: u64) {
+        b.extend_from_slice(&x.to_le_bytes());
+    }
+
+    fn push_str(b: &mut Vec<u8>, s: &str) {
+        push_u64(b, s.len() as u64);
+        b.extend_from_slice(s.as_bytes());
+    }
+
+    fn build_sample_gguf() -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(b"GGUF");
+        push_u32(&mut b, 3); // version
+        push_u64(&mut b, 1); // tensor_count
+        push_u64(&mut b, 3); // kv_count
+
+        // kv 1: general.architecture = "qwen3"
+        push_str(&mut b, "general.architecture");
+        push_u32(&mut b, 8); // tag: string
+        push_str(&mut b, "qwen3");
+
+        // kv 2: general.alignment = 32
+        push_str(&mut b, "general.alignment");
+        push_u32(&mut b, 4); // tag: u32
+        push_u32(&mut b, 32);
+
+        // kv 3: test.arr = [7, 8, 9]
+        push_str(&mut b, "test.arr");
+        push_u32(&mut b, 9); // tag: array
+        push_u32(&mut b, 4); // 元素类型 u32
+        push_u64(&mut b, 3); // 元素个数
+        for x in [7u32, 8, 9] {
+            push_u32(&mut b, x);
+        }
+
+        // 张量:t.weight, dims = [4, 3],F32,offset 0
+        push_str(&mut b, "t.weight");
+        push_u32(&mut b, 2); // 2 维
+        push_u64(&mut b, 4);
+        push_u64(&mut b, 3);
+        push_u32(&mut b, 0); // F32
+        push_u64(&mut b, 0); // 数据区偏移
+
+        while b.len() % 32 != 0 {
+            b.push(0);
+        }
+        for i in 0..12u32 {
+            b.extend_from_slice(&((i + 1) as f32).to_le_bytes());
+        }
+        b
+    }
+
+    fn temp_path(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("ferrum_{tag}_{}.gguf", std::process::id()))
+    }
+
+    #[test]
+    fn parses_synthetic_file() {
+        let path = temp_path("synth");
+        std::fs::write(&path, build_sample_gguf()).unwrap();
+
+        let g = GgufFile::open(&path).unwrap();
+        assert_eq!(g.version, GgufVersion::V3);
+        assert_eq!(g.alignment, 32);
+        assert_eq!(g.metadata.len(), 3);
+        assert_eq!(g.arch().unwrap(), "qwen3");
+        assert_eq!(g.get("test.arr").unwrap().as_array().unwrap().len(), 3);
+        assert_eq!(g.data_offset % 32, 0);
+
+        assert_eq!(g.tensors.len(), 1);
+        let t = g.tensor("t.weight").unwrap();
+        // 文件里是 ne = [4, 3],习惯形状要翻转
+        assert_eq!(t.shape(), vec![3, 4]);
+        assert_eq!(t.nelements(), 12);
+        assert_eq!(t.nbytes(), 48);
+
+        let bytes = g.tensor_bytes("t.weight").unwrap();
+        assert_eq!(bytes.len(), 48);
+        assert_eq!(f32::from_le_bytes(bytes[0..4].try_into().unwrap()), 1.0);
+        assert_eq!(f32::from_le_bytes(bytes[44..48].try_into().unwrap()), 12.0);
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn rejects_bad_magic() {
+        let path = temp_path("magic");
+        let mut b = build_sample_gguf();
+        b[0] = b'X';
+        std::fs::write(&path, b).unwrap();
+        assert!(GgufFile::open(&path).is_err());
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn rejects_truncated_file() {
+        let path = temp_path("trunc");
+        let mut b = build_sample_gguf();
+        b.truncate(20);
+        std::fs::write(&path, b).unwrap();
+        assert!(GgufFile::open(&path).is_err());
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// 和 Python 解析器(scripts/gguf_dump.py)对拍。
+    /// 模型不在时自动跳过,不会在别的机器上挂掉。
+    #[test]
+    fn matches_python_oracle_on_real_model() {
+        let path = std::path::Path::new("models/Qwen3-0.6B-Q4_K_M.gguf");
+        if !path.exists() {
+            eprintln!("跳过:没找到 {}", path.display());
+            return;
+        }
+        let g = GgufFile::open(path).unwrap();
+
+        assert_eq!(g.version, GgufVersion::V3);
+        assert_eq!(g.alignment, 32);
+        assert_eq!(g.metadata.len(), 32);
+        assert_eq!(g.tensors.len(), 310);
+        assert_eq!(g.data_offset, 5_952_192); // 来自 gguf_dump.py
+        assert_eq!(g.arch().unwrap(), "qwen3");
+
+        let total: u64 = g.tensors.iter().map(|t| t.nbytes()).sum();
+        assert_eq!(total, 390_753_280);
+
+        let emb = g.tensor("token_embd.weight").unwrap();
+        assert_eq!(emb.shape(), vec![151936, 1024]);
+        assert_eq!(emb.ggml_type, GgmlType::Q6K);
+        assert_eq!(emb.offset, 4096);
+
+        let q = g.tensor("blk.0.attn_q.weight").unwrap();
+        assert_eq!(q.shape(), vec![2048, 1024]);
+        assert_eq!(q.ggml_type, GgmlType::Q4K);
+
+        assert!(g.tensor("output.weight").is_none(), "这是 tie embedding 模型");
+        assert_eq!(g.tensor_bytes("token_embd.weight").unwrap().len(), emb.nbytes() as usize);
     }
 }

@@ -30,6 +30,9 @@ enum Cmd {
     Info {
         /// 模型文件路径
         model: PathBuf,
+        /// 额外打印完整的张量表(310 行)
+        #[arg(long)]
+        tensors: bool,
     },
     /// 加载模型并生成文本
     Run {
@@ -53,9 +56,13 @@ enum Cmd {
 fn main() -> Result<()> {
     match Cli::parse().command {
         Cmd::Doctor => doctor(),
-        Cmd::Info { model } => {
+        Cmd::Info { model, tensors } => {
             let g = GgufFile::open(&model)?;
             println!("{}", g.summary());
+            if tensors {
+                println!("\n--- 张量目录 ---");
+                println!("{}", g.tensor_table());
+            }
             Ok(())
         }
         Cmd::Run {

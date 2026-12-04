@@ -16,20 +16,29 @@ LLM 推理的 bug 不会报错,只会让输出变成乱码,没有里程碑切分
 
 ---
 
-## M1 — GGUF 解析(1–2 天)
+## M1 — GGUF 解析 ✅ 已完成
 
-目标:`ferrum info model.gguf` 能打印出全部超参和 300 来个张量名。
+目标:`ferrum info model.gguf` 能打印出全部超参和 310 个张量名。
 
-- [ ] `GgufFile::open`:读 magic / version / 两个 count
-- [ ] metadata KV 循环(13 种类型 + 嵌套 ARRAY)
-- [ ] tensor info 循环
-- [ ] `general.alignment` 对齐处理
-- [ ] 防御:count 与剩余字节数校验
+- [x] `Cursor`:带边界检查的顺序读取器
+- [x] `GgufFile::open`:读 magic / version / 两个 count
+- [x] metadata KV 循环(13 种类型 + 嵌套 ARRAY,含递归深度与长度防御)
+- [x] tensor info 循环
+- [x] `general.alignment` 向上取整
+- [x] 逐个张量做越界校验
+- [x] `ferrum info --tensors` 输出张量表
 
-**验收**:对 Qwen3-0.6B 打印出 `qwen3.block_count = 28`、`qwen3.attention.head_count = 16`,
-且 `tensors.len()` 和 llama.cpp 报的数量一致。
+**验收结果**(和 `scripts/gguf_dump.py` 对拍):
 
-**卡住时**:`docs/GGUF.md` 有完整的字段表;用 `xxd model.gguf | head -40` 对着看。
+| 项 | Rust | Python |
+|---|---|---|
+| metadata 条数 | 32 | 32 |
+| 张量数 | 310 | 310 |
+| data_offset | 5952192 | 5952192 |
+| 权重总字节 | 390753280 | 390753280 |
+| 张量名/类型/形状 | 310 条全一致 | — |
+
+另外还有 3 条单元测试用**手工构造的 GGUF** 覆盖了正常解析、魔数错误、文件截断。
 
 ---
 
