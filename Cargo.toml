@@ -12,12 +12,17 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1.0"
+axum = "0.7"
 bytemuck = { version = "1.16", features = ["derive"] }
 clap = { version = "4.5", features = ["derive"] }
 fastrand = "2.1"
 half = { version = "2.4", features = ["bytemuck"] }
 memmap2 = "0.9"
 rayon = "1.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
 
 # 里程碑 7 需要,先注释掉,省编译时间和平板依赖:
 # axum = "0.7"

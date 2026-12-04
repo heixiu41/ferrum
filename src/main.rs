@@ -35,6 +35,17 @@ enum Cmd {
         #[arg(long)]
         tensors: bool,
     },
+    /// 启动 OpenAI 兼容的 HTTP 服务
+    Serve {
+        /// 模型文件路径
+        model: PathBuf,
+        /// 监听端口
+        #[arg(long, default_value_t = 8080)]
+        port: u16,
+        /// 上下文长度上限
+        #[arg(long, default_value_t = 4096)]
+        ctx: usize,
+    },
     /// 加载模型并生成文本
     Run {
         /// 模型文件路径
@@ -68,6 +79,10 @@ fn main() -> Result<()> {
                 println!("{}", g.tensor_table());
             }
             Ok(())
+        }
+        Cmd::Serve { model, port, ctx } => {
+            let rt = tokio::runtime::Runtime::new()?;
+            rt.block_on(ferrum::server::serve(model, ctx, port))
         }
         Cmd::Run {
             model,
