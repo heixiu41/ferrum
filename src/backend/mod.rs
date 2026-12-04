@@ -20,9 +20,40 @@
 
 pub mod cpu;
 
-use crate::error::Result;
+use crate::error::{bail, Result};
 use crate::ops::{AttentionParams, RopeTable};
 use crate::tensor::Tensor;
+
+/// 后端种类。命令行用 `--backend cpu|cuda` 选。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendKind {
+    Cpu,
+    Cuda,
+}
+
+impl BackendKind {
+    pub fn from_name(s: &str) -> Result<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "cpu" => Ok(Self::Cpu),
+            "cuda" | "gpu" => Ok(Self::Cuda),
+            other => bail!("未知后端 {other}(可选:cpu, cuda)"),
+        }
+    }
+
+    /// 工厂:这是"换后端"的唯一入口。
+    ///
+    /// M8 的落地就是在这里加一个 `Ok(Box::new(cuda::CudaBackend::new()?))`,
+    /// 模型层、引擎层、CLI 都不用改。
+    pub fn create(self) -> Result<Box<dyn Backend>> {
+        match self {
+            Self::Cpu => Ok(Box::new(cpu::CpuBackend::new())),
+            Self::Cuda => bail!(
+                "CUDA 后端尚未实现(M8):目前只有 CPU 后端。\
+                 规划见 docs/ARCHITECTURE.md 第 7 节(惰性上传 + 混合执行)"
+            ),
+        }
+    }
+}
 
 /// 计算后端。所有方法都要求 `Send + Sync`,方便将来做多序列并发。
 pub trait Backend: Send + Sync {
