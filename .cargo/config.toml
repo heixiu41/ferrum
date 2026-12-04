@@ -2,7 +2,7 @@
 [build]
 target-dir = "D:/rust-target"
 
-# 里程碑 6(性能优化)时把下面两行取消注释,让编译器针对你的 CPU 生成 AVX2/FMA 指令。
-# 注意:打开后二进制就不能拿到别的机器上跑了。
-# [target.x86_64-pc-windows-msvc]
-# rustflags = ["-C", "target-cpu=native"]
+# 性能优化:让编译器生成 AVX2/FMA 指令。默认目标是 x86-64(只有 SSE2),
+# 打开后点积/解码循环能宽 2 倍。代价:二进制只能在本机(或同指令集机器)上跑。
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-cpu=native"]
