@@ -98,15 +98,9 @@ impl Utf8Chunker {
     }
 }
 
-pub async fn serve(
-    model: PathBuf,
-    ctx: usize,
-    port: u16,
-    kind: crate::backend::BackendKind,
-) -> anyhow::Result<()> {
+pub async fn serve(model: PathBuf, ctx: usize, port: u16) -> anyhow::Result<()> {
     println!("加载模型:{}", model.display());
-    let backend = kind.create()?;
-    println!("后端:{}", backend.name());
+    let backend = Box::new(CpuBackend::new());
     let engine = Engine::load(&model, backend, ctx)?;
     let model_id = model
         .file_stem()
