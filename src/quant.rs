@@ -18,6 +18,9 @@
 
 use half::f16;
 
+use crate::error::{bail, Result};
+use crate::tensor::DType;
+
 /// K-quant 的 super-block 元素数。
 pub const QK_K: usize = 256;
 
@@ -74,10 +77,28 @@ pub struct BlockQ8_0 {
 ///
 /// 验证方法:用 `llama.cpp` 的 `gguf-py` 或者随便一个 Python 脚本把同一个
 /// 张量反量化出来,和你 Rust 的结果逐元素比对,误差应该在 1e-6 以内。
-pub fn dequantize_row(ggml_type: crate::gguf::GgmlType, src: &[u8], dst: &mut [f32]) {
-    let _ = (ggml_type, src);
-    dst.fill(0.0);
-    todo!("M2: 先实现 Q8_0,再实现 Q4_K / Q6_K,每实现一个就补一个往返测试")
+pub fn dequantize_row(dtype: DType, src: &[u8], dst: &mut [f32]) -> Result<()> {
+    match dtype {
+        DType::Q8_0 => dequantize_q8_0(src, dst),
+        DType::Q4K => dequantize_q4_k(src, dst),
+        DType::Q6K => dequantize_q6_k(src, dst),
+        other => bail!("{other:?} 不是量化类型,不需要反量化"),
+    }
+}
+
+fn dequantize_q8_0(src: &[u8], dst: &mut [f32]) -> Result<()> {
+    let _ = (src, dst);
+    todo!("M2 热身:Q8_0 每 34 字节解 32 个数,w = d * q,d 是 f16")
+}
+
+fn dequantize_q4_k(src: &[u8], dst: &mut [f32]) -> Result<()> {
+    let _ = (src, dst);
+    todo!("M2 主菜:Q4_K 每 144 字节解 256 个数,注意 6-bit scale 的交叉打包")
+}
+
+fn dequantize_q6_k(src: &[u8], dst: &mut [f32]) -> Result<()> {
+    let _ = (src, dst);
+    todo!("M2:Q6_K 每 210 字节解 256 个数,quants 分散在 ql 的低 4 位和 qh 的高 2 位")
 }
 
 /// Q4_K 的 6-bit scale/min 解包。最反直觉的一段代码。

@@ -68,26 +68,49 @@ $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
 
 ```
 src/
-  main.rs        CLI 入口(doctor / info / run)
-  lib.rs         模块地图
-  error.rs       错误类型
-  gguf.rs        ── M1  容器解析
-  quant.rs       ── M2  量化块与反量化
-  tensor.rs      张量视图(借用 mmap,零拷贝)
-  tokenizer.rs   ── M3  BPE
-  cpu.rs         ── M4/M6  kernel,90% 的时间在这里
-  model.rs       ── M4/M5  Qwen3 结构 + KV cache + forward
-  sampler.rs     ── M5  采样
-  engine.rs         门面:加载 → 生成
+  main.rs          CLI(doctor / info / run)
+  lib.rs           模块地图 + 分层约束
+  error.rs         错误类型
+  gguf.rs          M1 ✅ 容器解析(游标 + 防御校验 + 名字索引)
+  tensor.rs        M1 ✅ TensorSpec/Tensor 零拷贝视图
+  ops.rs           M4 ✅ 标量算子(rmsnorm / rope / attention / matvec)
+  quant.rs         M2 ⬜ 量化块解码(Q8_0 / Q4_K / Q6_K)
+  tokenizer.rs     M3 ⬜ BPE
+  sampler.rs       M5 ✅ 温度 / top-k / top-p / 重复惩罚
+  engine.rs        ✅ 加载 → 生成门面
+  backend/
+    mod.rs         M4 ✅ Backend trait —— 唯一的计算接口
+    cpu.rs         M4 ✅ CPU 实现(权重 dtype 分派)
+  model/
+    mod.rs         M4 ✅ Qwen3 层布局 + forward
+    config.rs      ✅ 超参解析与校验
+    kv.rs          ✅ KV cache
 docs/
   ROADMAP.md     里程碑与验收标准
   GGUF.md        格式速查表
-  ARCHITECTURE.md 前向数学、精度策略、性能模型
+  ARCHITECTURE.md 分层、前向数学、精度策略、性能模型
 scripts/
   fetch-model.ps1 下载模型(ModelScope 源,~8 MB/s)
   gguf_dump.py    独立 GGUF 解析器 —— M1 的对拍基准
   reference.py    transformers 参考实现 —— M4 的对拍基准
 ```
+
+### 分层约束(改代码前先看这个)
+
+```
+engine / main
+    ↓
+model/  ── 只调用 Backend trait,不直接调 ops
+    ↓
+backend::Backend  ←── CPU / CUDA 在这里切换
+    ↓
+ops / quant
+    ↓
+tensor / gguf
+```
+
+**模型层不知道权重是 f32 还是 Q4_K,也不知道跑在内存还是显存。**
+加 CUDA 后端时,`model/` 一行都不用改。
 
 ---
 

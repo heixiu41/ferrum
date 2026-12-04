@@ -168,12 +168,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
+name = "fastrand"
+version = "2.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
+
+[[package]]
 name = "ferrum"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "bytemuck",
  "clap",
+ "fastrand",
  "half",
  "memmap2",
  "rayon",

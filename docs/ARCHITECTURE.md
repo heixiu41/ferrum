@@ -132,19 +132,38 @@ tok/s 上限 = 内存带宽 / 权重字节数
 
 2080 Ti 的实测带宽利用率通常 60-70%,所以 14B 实际 45 tok/s 左右是合理目标。
 
-## 7. 后端抽象(为 M8 预留)
+## 7. 后端抽象(已实现)
 
-不要在 `Model::forward` 里直接调 `cpu::matvec`。第一版直接调没问题,
-但 M8 之前把它改成:
+核心是一个 object-safe 的 trait:
 
 ```rust
-trait Backend {
-    fn matvec(&self, w: &Weight, x: &Tensor, out: &mut Tensor) -> Result<()>;
-    fn rms_norm(&self, ...) -> Result<()>;
-    fn attention(&self, ...) -> Result<()>;
+pub trait Backend: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn matvec(&self, w: &Tensor<'_>, x: &[f32], y: &mut [f32]) -> Result<()>;
+    fn rms_norm(&self, x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) -> Result<()>;
+    fn softmax(&self, x: &mut [f32]) -> Result<()>;
+    fn silu_mul(&self, gate: &mut [f32], up: &[f32]) -> Result<()>;
+    fn rope(&self, x: &mut [f32], n_heads: usize, pos: usize, table: &RopeTable) -> Result<()>;
+    fn attention(&self, q: &[f32], k: &[f32], v: &[f32], out: &mut [f32],
+                 p: &AttentionParams) -> Result<()>;
 }
 ```
 
-`CpuBackend` / `CudaBackend` 各实现一份,`Model` 只依赖 trait。
-这样 CUDA 后端可以只实现最热的 `matvec`,其余先落到 CPU 上,
-**混合执行**反而上手最快。
+三个刻意的设计:
+
+1. **`matvec` 收的是 `&Tensor`,不是 `&[f32]`。**
+   dtype 分派藏在后端里:后端拿到 Q4_K 权重就走进量化 kernel,
+   拿到 f32 就走朴素循环。模型层永远只看到"给我算 W·x"。
+
+2. **trait 保持 object-safe(没有泛型方法、没有关联类型)。**
+   这样 `Box<dyn Backend>` 可以直接塞进 `Model`,`Engine::load` 里换一行就换后端。
+   代价是虚调用开销 —— 但一次 `matvec` 要跑几百万次乘加,一次虚调用(~2 ns)不值得优化。
+
+3. **GPU 的显存分配不进 trait。**
+   `CudaBackend` 内部用 `HashMap<(数据指针, 字节数), CudaBuffer>` 做**惰性上传**:
+   第一次看到某块权重就拷进显存,之后命中缓存。这样 trait 不用为 GPU 变形,
+   而 CPU 路径零成本。
+
+M8 的落地顺序建议:先实现 `matvec` 的 f16 版本(其它算子先落回 CPU),
+**混合执行**能最早跑出第一个 token;再逐个把 attention、rmsnorm 搬上 GPU。
+一上来就写完整 CUDA 后端,大概率两周看不到输出。

@@ -31,7 +31,7 @@
 //! 写这个正则有点痛苦。**第一版可以偷懒**:按空格 + 标点粗切,先把模型跑通,
 //! 准确率不够再补。区别只在某些边界情况的 token 切法。
 
-use crate::error::Result;
+use crate::error::{bail, Result};
 use crate::gguf::GgufFile;
 use std::collections::HashMap;
 
@@ -61,7 +61,7 @@ impl Tokenizer {
     ///    `tokenizer.ggml.add_bos_token`。
     pub fn from_gguf(g: &GgufFile) -> Result<Self> {
         let _ = g;
-        todo!("M3: 从 tokenizer.ggml.tokens / merges 重建词表")
+        bail!("M3:分词器还没实现(见 docs/ROADMAP.md),暂时只能跑 `ferrum info`")
     }
 
     /// 文本 → token id 序列。
@@ -75,9 +75,9 @@ impl Tokenizer {
     ///    把它替换成合并后的 id,直到没有可合并的对。
     ///    > 朴素实现是 O(n²),先写朴素版;M6 再用 `Vec` 的原地压缩优化。
     /// 4. 如果 `add_bos`,在最前面插 bos_id。
-    pub fn encode(&self, text: &str) -> Vec<TokenId> {
+    pub fn encode(&self, text: &str) -> Result<Vec<TokenId>> {
         let _ = text;
-        todo!("M3: 实现 byte-level BPE 编码")
+        bail!("M3:分词器还没实现(见 docs/ROADMAP.md),现在只能跑 `ferrum info`")
     }
 
     /// token id 序列 → 文本。

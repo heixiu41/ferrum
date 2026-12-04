@@ -8,7 +8,8 @@
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use ferrum::cpu::CpuFeatures;
+use ferrum::backend::cpu::CpuBackend;
+use ferrum::backend::Backend;
 use ferrum::engine::{Engine, GenOptions};
 use ferrum::gguf::GgufFile;
 use ferrum::sampler::SamplingParams;
@@ -73,7 +74,18 @@ fn main() -> Result<()> {
             ctx,
         } => {
             println!("加载模型:{}", model.display());
-            let mut engine = Engine::load(&model, ctx)?;
+            let backend = Box::new(CpuBackend::new());
+            println!("后端:{}", backend.name());
+            let loaded = ferrum::model::Model::load(&model, backend, ctx)?;
+            println!(
+                "结构:{} 层,hidden={},q/kv 头={}/{},权重 {:.2} GB",
+                loaded.cfg.n_layers,
+                loaded.cfg.hidden_size,
+                loaded.cfg.n_heads,
+                loaded.cfg.n_kv_heads,
+                loaded.weight_bytes() as f64 / 1e9
+            );
+            let mut engine = Engine::from_model(loaded, ctx)?;
 
             let mut opts = GenOptions {
                 max_tokens,
@@ -101,10 +113,12 @@ fn main() -> Result<()> {
     }
 }
 
-/// 环境自检。这个函数不依赖任何未实现的模块,现在就能验证工具链通了。
+/// 环境自检。不依赖 tokenizer / 量化 kernel,现在就能验证工具链通了。
 fn doctor() -> Result<()> {
-    let f = CpuFeatures::detect();
+    let backend = CpuBackend::new();
+    let f = backend.features;
     println!("Ferrum {}", ferrum::VERSION);
+    println!("后端: {}", backend.name());
     println!("CPU 特性: AVX2={} FMA={} AVX-512={}", f.avx2, f.fma, f.avx512);
     println!("rayon 线程数: {}", rayon::current_num_threads());
     println!(
@@ -118,8 +132,8 @@ fn doctor() -> Result<()> {
     }
 
     println!("\n下一步:");
-    println!("  1. 把 Qwen3-0.6B 的 GGUF 放到 models/ 下");
-    println!("  2. cargo run --release -- info models/你的模型.gguf");
-    println!("  3. 从 docs/ROADMAP.md 的 M1 开始写");
+    println!("  1. cargo test --release         # 单元测试");
+    println!("  2. cargo run --release -- info models\\Qwen3-0.6B-Q4_K_M.gguf");
+    println!("  3. 实现 M2 反量化后,`run` 就能跑通");
     Ok(())
 }

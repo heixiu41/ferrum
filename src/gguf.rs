@@ -255,6 +255,8 @@ pub struct GgufFile {
     mmap: memmap2::Mmap,
     /// tensor data 区(对齐之后)在文件里的绝对偏移。
     data_offset: usize,
+    /// 张量名 → `tensors` 下标。M4 每个 token 要查几百次,不能线性扫。
+    index: HashMap<String, usize>,
 }
 
 // ---------------------------------------------------------------------------
@@ -499,6 +501,13 @@ impl GgufFile {
             }
         }
 
+        let mut index = HashMap::with_capacity(tensors.len());
+        for (i, t) in tensors.iter().enumerate() {
+            if index.insert(t.name.clone(), i).is_some() {
+                bail!("张量名重复:{}", t.name);
+            }
+        }
+
         Ok(Self {
             version,
             metadata,
@@ -506,7 +515,15 @@ impl GgufFile {
             alignment,
             mmap,
             data_offset: data_offset as usize,
+            index,
         })
+    }
+
+    /// tensor data 区(对齐之后)的整个切片。
+    ///
+    /// `TensorSpec::offset` 就是相对这个切片起点的偏移。
+    pub fn data(&self) -> &[u8] {
+        &self.mmap[self.data_offset..]
     }
 
     /// 取一个必需的 metadata。
@@ -535,7 +552,7 @@ impl GgufFile {
     }
 
     pub fn tensor(&self, name: &str) -> Option<&TensorInfo> {
-        self.tensors.iter().find(|t| t.name == name)
+        self.index.get(name).map(|&i| &self.tensors[i])
     }
 
     /// 拿到张量的原始字节(可能是量化的)。
