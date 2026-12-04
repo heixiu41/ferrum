@@ -52,6 +52,87 @@ impl Default for CpuBackend {
     }
 }
 
+/// AVX2 版 Q4_K 行点积。
+///
+/// 内层一次处理 8 个权重:8 字节 → 8 个 i32 → 取低/高半字节 → 转 f32 →
+/// `w = d*sc*q - dmin*m` → FMA 累加。scale/min 每 32 个权重才解一次,
+/// 留在标量侧,不进内层循环。
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_q4k_row_avx2(row: &[u8], x: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mask = _mm256_set1_epi32(0x0F);
+    let mut xi = 0usize;
+
+    for blk in row.chunks_exact(144) {
+        let d = half_at(blk, 0);
+        let dmin = half_at(blk, 2);
+        let scales = &blk[4..16];
+        let qs = blk[16..144].as_ptr();
+
+        let mut is = 0usize;
+        for j in (0..256).step_by(64) {
+            let (sc1, m1) = get_scale_min_k4(is, scales);
+            let (sc2, m2) = get_scale_min_k4(is + 1, scales);
+            let d1 = _mm256_set1_ps(d * sc1 as f32);
+            let n1 = _mm256_set1_ps(dmin * m1 as f32);
+            let d2 = _mm256_set1_ps(d * sc2 as f32);
+            let n2 = _mm256_set1_ps(dmin * m2 as f32);
+
+            let q = qs.add((is / 2) * 32);
+            let xp0 = x.as_ptr().add(xi + j);
+            let xp1 = x.as_ptr().add(xi + j + 32);
+
+            for k in 0..4 {
+                let bytes = _mm_loadl_epi64(q.add(k * 8) as *const __m128i);
+                let v = _mm256_cvtepu8_epi32(bytes);
+                let lo = _mm256_and_si256(v, mask);
+                let hi = _mm256_and_si256(_mm256_srli_epi32(v, 4), mask);
+
+                let w_lo = _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(lo), d1), n1);
+                let w_hi = _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(hi), d2), n2);
+
+                acc0 = _mm256_fmadd_ps(w_lo, _mm256_loadu_ps(xp0.add(k * 8)), acc0);
+                acc1 = _mm256_fmadd_ps(w_hi, _mm256_loadu_ps(xp1.add(k * 8)), acc1);
+            }
+            is += 2;
+        }
+        xi += 256;
+    }
+
+    let s = _mm256_add_ps(acc0, acc1);
+    let hi = _mm256_extractf128_ps(s, 1);
+    let lo = _mm256_castps256_ps128(s);
+    let mut s128 = _mm_add_ps(lo, hi);
+    s128 = _mm_add_ps(s128, _mm_movehdup_ps(s128));
+    s128 = _mm_add_ss(s128, _mm_movehl_ps(s128, s128));
+    _mm_cvtss_f32(s128)
+}
+
+/// Q4_K 的 AVX2 并行外壳。特性在运行时检查过才会进来。
+#[cfg(target_arch = "x86_64")]
+fn matvec_q4k_avx2(w: &Tensor<'_>, x: &[f32], y: &mut [f32]) -> Result<()> {
+    let row_bytes = w.row_bytes();
+    let k = x.len();
+    if k % 256 != 0 {
+        bail!("列数 {k} 不是 256 的整数倍");
+    }
+    if w.data.len() < y.len() * row_bytes {
+        bail!("量化权重数据不足");
+    }
+    use rayon::prelude::*;
+    let data = w.data;
+    y.par_iter_mut().enumerate().for_each(|(i, o)| {
+        let row = &data[i * row_bytes..(i + 1) * row_bytes];
+        // SAFETY: 调用方已确认 avx2 与 fma 可用。
+        *o = unsafe { dot_q4k_row_avx2(row, x) };
+    });
+    Ok(())
+}
+
 /// 量化 matvec 的**参考实现**:按行解码到线程局部缓冲,再点积。
 ///
 /// 实测比"边解边乘"的手写融合版本更快 —— 因为这两个朴素循环
@@ -119,7 +200,11 @@ impl Backend for CpuBackend {
                     bytemuck::try_cast_slice(w.data).map_err(|e| anyhow::anyhow!("{e}"))?;
                 matvec_half(ws, x, y, |v| f32::from_bits((v as u32) << 16))
             }
-            // 量化权重:朴素路径反而是最快的(见函数注释)
+            // Q4_K 占权重的大头,有 AVX2 就走手写内核
+            #[cfg(target_arch = "x86_64")]
+            DType::Q4K if self.features.avx2 && self.features.fma => matvec_q4k_avx2(w, x, y),
+
+            // 其余量化权重:朴素路径(编译器自动向量化)
             DType::Q4K | DType::Q6K | DType::Q8_0 => matvec_quantized_ref(w, x, y),
 
             other => bail!(
@@ -378,6 +463,36 @@ mod tests {
         assert!((y[0] - 496.0).abs() < 1e-4, "y = {}", y[0]);
     }
 
+    /// 手写 AVX2 内核必须和标量版本一致。
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_q4k_matches_scalar() {
+        if !(std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")) {
+            eprintln!("跳过:CPU 没有 AVX2+FMA");
+            return;
+        }
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("models/Qwen3-0.6B-Q4_K_M.gguf");
+        if !path.exists() {
+            eprintln!("跳过:模型不在");
+            return;
+        }
+        let g = crate::gguf::GgufFile::open(&path).unwrap();
+        let spec = crate::tensor::TensorSpec::from_gguf(&g, "blk.0.attn_q.weight").unwrap();
+        let view = spec.view(g.data()).unwrap();
+        let k = view.cols();
+        let rb = view.row_bytes();
+        let x: Vec<f32> = (0..k).map(|i| ((i % 13) as f32 - 6.0) * 0.1).collect();
+
+        for r in [0usize, 1, 7, 2047] {
+            let row = &view.data[r * rb..(r + 1) * rb];
+            let want = dot_q4k_row(row, &x);
+            let got = unsafe { dot_q4k_row_avx2(row, &x) };
+            let tol = want.abs().max(1.0) * 1e-4;
+            assert!((got - want).abs() < tol, "row {r}: avx2={got} scalar={want}");
+        }
+    }
+
     #[test]
     fn quantized_matvec_rejects_bad_shape() {
         // 列数 250 不是 256 的整数倍
@@ -389,7 +504,7 @@ mod tests {
         };
         let mut y = [0.0f32; 1];
         let err = CpuBackend::new().matvec(&t, &[0.0; 250], &mut y).unwrap_err();
-        assert!(err.to_string().contains("块大小"));
+        assert!(err.to_string().contains("整数倍"), "err = {err}");
     }
 
     /// 融合 kernel 必须和"解码到缓冲再点积"的参考路径一致。
