@@ -83,9 +83,43 @@ impl Backend for CpuBackend {
                     bytemuck::try_cast_slice(w.data).map_err(|e| anyhow::anyhow!("{e}"))?;
                 matvec_half(ws, x, y, |v| f32::from_bits((v as u32) << 16))
             }
-            // M2 之前,量化权重直接说不支持 —— 但错误信息要能指导下一步。
+            // 量化权重:先按行解码到线程局部缓冲,再做点积。
+            // 这不是性能最优(M6 会改成边解边乘),但它是**正确性基准**:
+            // 后面所有 SIMD / 融合 kernel 都要和它比。
+            other if other.is_quantized() => {
+                let row_bytes = w.row_bytes();
+                let k = x.len();
+                let (blk_elems, _) = other.block();
+                if k % blk_elems != 0 {
+                    bail!("列数 {k} 不是块大小 {blk_elems} 的整数倍");
+                }
+                if w.data.len() < y.len() * row_bytes {
+                    bail!(
+                        "量化权重数据不足:需要 {} 字节,只有 {}",
+                        y.len() * row_bytes,
+                        w.data.len()
+                    );
+                }
+                use rayon::prelude::*;
+                let data = w.data;
+                y.par_iter_mut()
+                    .enumerate()
+                    .for_each_init(|| vec![0.0f32; k], |row_buf, (i, o)| {
+                        let row = &data[i * row_bytes..(i + 1) * row_bytes];
+                        // 行长度和缓冲长度上面都校验过了,这里不会失败
+                        crate::quant::dequantize_row(other, row, row_buf)
+                            .expect("行长已校验");
+                        let mut acc = 0.0f32;
+                        for (&a, &b) in row_buf.iter().zip(x) {
+                            acc += a * b;
+                        }
+                        *o = acc;
+                    });
+                Ok(())
+            }
+            // 尚未支持的格式,给出可执行的下一步提示。
             other => bail!(
-                "张量 {} 是 {other:?},量化 matvec 还没实现(见 docs/ROADMAP.md 的 M2)",
+                "张量 {} 是 {other:?},这个量化格式的 matvec 还没实现",
                 w.name
             ),
         }
@@ -171,15 +205,37 @@ mod tests {
     }
 
     #[test]
-    fn quantized_matvec_reports_todo() {
+    fn quantized_matvec_runs() {
+        // 构造一个 Q8_0 行:d = 1.0,qs = 0..31,配全 1 的 x
+        // 期望 y = Σ 0..31 = 496
+        let mut data = vec![0u8; 34];
+        data[0..2].copy_from_slice(&half::f16::from_f32(1.0).to_bits().to_le_bytes());
+        for i in 0..32 {
+            data[2 + i] = i as u8;
+        }
         let t = Tensor {
             name: "w",
-            shape: &[1, 256],
+            shape: &[1, 32],
+            dtype: DType::Q8_0,
+            data: &data,
+        };
+        let x = vec![1.0f32; 32];
+        let mut y = [0.0f32; 1];
+        CpuBackend::new().matvec(&t, &x, &mut y).unwrap();
+        assert!((y[0] - 496.0).abs() < 1e-4, "y = {}", y[0]);
+    }
+
+    #[test]
+    fn quantized_matvec_rejects_bad_shape() {
+        // 列数 250 不是 256 的整数倍
+        let t = Tensor {
+            name: "w",
+            shape: &[1, 250],
             dtype: DType::Q4K,
             data: &[0u8; 144],
         };
         let mut y = [0.0f32; 1];
-        let err = CpuBackend::new().matvec(&t, &[0.0; 256], &mut y).unwrap_err();
-        assert!(err.to_string().contains("M2"));
+        let err = CpuBackend::new().matvec(&t, &[0.0; 250], &mut y).unwrap_err();
+        assert!(err.to_string().contains("块大小"));
     }
 }

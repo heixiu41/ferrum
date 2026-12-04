@@ -42,28 +42,36 @@ LLM 推理的 bug 不会报错,只会让输出变成乱码,没有里程碑切分
 
 ---
 
-## M2 — 反量化(2–3 天)
+## M2 — 反量化 ✅ 已完成
 
-- [ ] `dequantize_row` 支持 Q8_0(最简单,先做)
-- [ ] 支持 Q4_K(6-bit scale 解包是最难的一段)
-- [ ] 支持 Q6_K
-- [ ] 单元测试:反量化结果和 Python `gguf-py` 逐元素对拍,误差 < 1e-6
+- [x] `dequantize_row` 支持 Q8_0
+- [x] 支持 Q4_K(6-bit scale 交叉解包 `get_scale_min_k4`)
+- [x] 支持 Q6_K(低 4 位在 `ql`,高 2 位在 `qh`)
+- [x] 和 Python 参考实现逐元素对拍,误差 < 1e-6
+- [x] CPU 后端的量化 matvec(先按行解码再做点积,作为正确性基准)
 
-**验收**:随便取 `blk.0.attn_q.weight` 的前 256 个值,和 Python 算的完全一致。
+**验收结果**:`tests/golden/` 里的三份 golden(Q4_K ×2、Q6_K ×1)全部通过。
 
-> ⚠️ 这一步不做好,后面所有数值都是错的,而且**不会报错**。必须有对拍。
+> 对拍时抓到过一个真 bug:Python 参考实现里 Q6_K 用 `append` 写成了交错顺序,
+> 而 ggml 的布局是 `[y0..y31, y32..y63, ...]`。**参考实现也会错** ——
+> 这就是为什么要两边都写、然后逐元素比。
 
 ---
 
-## M3 — 分词器(2–3 天)
+## M3 — 分词器 ✅ 已完成
 
-- [ ] 从 `tokenizer.ggml.tokens` / `merges` 重建词表
-- [ ] `encode`:预切分 → byte-level BPE 合并
-- [ ] `decode`:拼字节 → UTF-8
-- [ ] 往返测试:`decode(encode("你好,世界 123")) == "你好,世界 123"`
+- [x] 从 `tokenizer.ggml.tokens` / `merges` 重建词表
+- [x] GPT-2 的 byte→unicode γ 映射(空格 → `Ġ`,换行 → `Ċ`)
+- [x] 预切分扫描器(缩写 / 字母串 / 单个数字 / 标点串 / 空白)
+- [x] `encode`:字节 → 单字节 token → 按 rank 反复合并
+- [x] `decode`:先拼字节再 `from_utf8_lossy`
+- [x] 自检:800 个纯字母 token 编码后还原成自身 id
 
-**验收**:`encode("Hello")` 得到的 id 和 transformers 的 `tokenizer("Hello")` 完全一致。
-中文也要测。
+**验收结果**:词表 151936、merges 151387;中英文往返一致。
+
+---
+
+## M3 — 分词器 ✅ 已完成(见上)
 
 ---
 

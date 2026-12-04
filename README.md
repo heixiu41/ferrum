@@ -6,12 +6,12 @@
 > 从 GGUF 字节、量化块、BPE 分词,到 attention kernel 和 CUDA 图。
 
 ```
-☑ 环境与骨架        ← 你在这里
-☐ GGUF 解析         M1
-☐ 反量化 Q4_K/Q6_K  M2
-☐ BPE 分词器        M3
-☐ Forward 跑通      M4  ★ 最难
-☐ KV cache + 采样   M5  → 能说人话
+☑ 环境与骨架
+☑ GGUF 解析         M1  310 张量 / 32 metadata 与 Python 零差异
+☑ 反量化 Q4_K/Q6_K  M2  golden 对拍误差 < 1e-6
+☑ BPE 分词器        M3  151936 词表,中英文往返一致
+☑ Forward 跑通      M4  "The capital of France is" → " Paris."
+☑ KV cache + 采样   M5  ~3 tok/s(朴素实现)
 ☐ CPU 性能优化      M6  → 25+ tok/s
 ☐ HTTP 服务         M7  → OpenAI 兼容
 ☐ CUDA 后端         M8

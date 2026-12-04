@@ -50,20 +50,22 @@ y_i = x_i / rms * w_i
 
 和 LayerNorm 的区别:**不减均值**,没有 bias。
 
-### RoPE(相邻配对,Qwen3 用这个)
+### RoPE(前后半段配对,Qwen/Llama 用这个)
 
-对每个头内的第 `i` 对 (2i, 2i+1):
+HuggingFace 的实现是 `rotate_half(x) = cat(-x[half:], x[:half])`,
+展开后即对 `i ∈ [0, half)`:
 
 ```
 θ = pos * rope_theta^(-2i / head_dim)
-x'[2i]   = x[2i]·cosθ - x[2i+1]·sinθ
-x'[2i+1] = x[2i]·sinθ + x[2i+1]·cosθ
+x'[i]      = x[i]      · cosθ - x[i+half] · sinθ
+x'[i+half] = x[i+half] · cosθ + x[i]      · sinθ
 ```
 
-`rope_theta = 1e6`。序列越长、频率越低,位置分辨率越高。
+`rope_theta = 1e6`(Qwen3),每头 `half = head_dim / 2 = 64` 个频率。
 
-> GPT-NeoX / Llama 的某些实现用"前后半段配对"(i 和 i + head_dim/2)。
-> **两者不兼容**,搞混了模型不会崩,只会输出乱码。Qwen3 是相邻配对。
+> ⚠️ 别写成"相邻维度配对" `(2i, 2i+1)`。那是对角线排布的实现(如 GPT-J
+> 的部分变体)用的,和 Qwen 不兼容。**搞错了不会报错**,但位置信息全乱,
+> 模型的典型症状是变成复读机(`4,4,4,4`,`the the`)。
 
 ### GQA Attention
 

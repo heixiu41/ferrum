@@ -162,8 +162,24 @@ impl RopeTable {
 
     /// 原地旋转 `[n_heads, head_dim]`。
     ///
-    /// Qwen3 / Llama 用**相邻维度配对**:`(x[2i], x[2i+1])`。
-    /// 不是 GPT-NeoX 的"前后半段配对" —— 搞混了不报错,只会输出乱码。
+    /// ## 配对方式(最容易搞错的地方)
+    ///
+    /// Qwen / Llama 的 HF 实现用 `rotate_half`:
+    ///
+    /// ```text
+    /// rotate_half(x) = cat(-x[half:], x[:half])
+    /// q' = q * cos + rotate_half(q) * sin
+    /// ```
+    ///
+    /// 展开后是**前后半段配对** `(i, i + half)`:
+    ///
+    /// ```text
+    /// q'[i]      = q[i]      * cos(θ_i) - q[i+half]      * sin(θ_i)
+    /// q'[i+half] = q[i+half] * cos(θ_i) + q[i]           * sin(θ_i)
+    /// ```
+    ///
+    /// 而不是"相邻维度配对" `(2i, 2i+1)` —— 那个是 GPT-J/GPT-2 之外的
+    /// 少数实现用的。搞混了不会报错,只会让模型输出变成复读机。
     pub fn apply(&self, x: &mut [f32], n_heads: usize, pos: usize) -> Result<()> {
         if pos >= self.max_seq {
             bail!("RoPE 位置 {pos} 超出预计算范围 {}", self.max_seq);
@@ -181,10 +197,10 @@ impl RopeTable {
             for i in 0..self.half {
                 let c = self.cos[base + i];
                 let s = self.sin[base + i];
-                let a = head[2 * i];
-                let b = head[2 * i + 1];
-                head[2 * i] = a * c - b * s;
-                head[2 * i + 1] = a * s + b * c;
+                let a = head[i];
+                let b = head[i + self.half];
+                head[i] = a * c - b * s;
+                head[i + self.half] = a * s + b * c;
             }
         }
         Ok(())
@@ -350,6 +366,32 @@ mod tests {
         for (a, b) in x.iter().zip(&orig) {
             assert!(close(*a, *b, 1e-6));
         }
+    }
+
+    /// 钉死配对约定:必须是 (i, i+half),不是 (2i, 2i+1)。
+    #[test]
+    fn rope_pairs_first_half_with_second_half() {
+        let head_dim = 8;
+        let half = head_dim / 2;
+        // 用较大的 pos,让 i=2 那个频率真的转起来(sin 不能接近 0)
+        let table = RopeTable::new(head_dim, 4096, 1_000_000.0);
+        let pos = 1000;
+
+        // 只有 x[2] 非零 → 旋转后能量应该出现在下标 2 和 2+half 上
+        let mut x = vec![0.0f32; head_dim];
+        x[2] = 1.0;
+        table.apply(&mut x, 1, pos).unwrap();
+
+        let energy: f32 = x.iter().map(|v| v * v).sum();
+        assert!(close(energy, 1.0, 1e-5));
+        assert!(x[2].abs() > 0.1, "x[2] 应该守恒到 cos 分量,实际 {}", x[2]);
+        assert!(
+            x[2 + half].abs() > 0.1,
+            "x[2+half] 应该拿到 sin 分量,实际 {}",
+            x[2 + half]
+        );
+        // 相邻配对的话能量会跑到 x[3];这里断言它没有
+        assert!(x[3].abs() < 1e-6, "x[3] 不该被动到(说明用了相邻配对)");
     }
 
     #[test]
