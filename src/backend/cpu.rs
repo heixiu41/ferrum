@@ -52,6 +52,109 @@ impl Default for CpuBackend {
     }
 }
 
+/// AVX2 版 Q6_K 行点积。
+///
+/// 6 bit 的量化值拆在两处:低 4 位在 `ql`,高 2 位在 `qh`。每 8 个值一组:
+/// 需要 8 字节 `ql[l..]`、8 字节 `ql[l+32..]`、8 字节 `qh[l..]`,
+/// 组合出 q1..q4 四组,各乘自己的 scale 再累加。
+///
+/// 每 8 个 l 的 `is = l/16` 是常量,所以 scale 仍在标量侧算。
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_q6k_row_avx2(row: &[u8], x: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+
+    let mut acc = _mm256_setzero_ps();
+    let mask_lo = _mm256_set1_epi32(0x0F);
+    let mask_3 = _mm256_set1_epi32(3);
+    let c32 = _mm256_set1_epi32(32);
+    let mut xi = 0usize;
+
+    for blk in row.chunks_exact(210) {
+        let ql = blk.as_ptr();
+        let qh = blk.as_ptr().add(128);
+        let sc = blk.as_ptr().add(192) as *const i8;
+        let d = half_at(blk, 208);
+
+        for n in 0..2 {
+            let ql_n = ql.add(n * 64);
+            let qh_n = qh.add(n * 32);
+            let sc_n = sc.add(n * 8);
+            let xb = x.as_ptr().add(xi + n * 128);
+
+            for l in (0..32).step_by(8) {
+                let v1 = _mm256_cvtepu8_epi32(_mm_loadl_epi64(ql_n.add(l) as *const __m128i));
+                let v2 = _mm256_cvtepu8_epi32(_mm_loadl_epi64(ql_n.add(32 + l) as *const __m128i));
+                let v3 = _mm256_cvtepu8_epi32(_mm_loadl_epi64(qh_n.add(l) as *const __m128i));
+
+                let q1 = _mm256_sub_epi32(
+                    _mm256_or_si256(
+                        _mm256_and_si256(v1, mask_lo),
+                        _mm256_slli_epi32(_mm256_and_si256(v3, mask_3), 4),
+                    ),
+                    c32,
+                );
+                let q2 = _mm256_sub_epi32(
+                    _mm256_or_si256(
+                        _mm256_and_si256(v2, mask_lo),
+                        _mm256_slli_epi32(_mm256_and_si256(_mm256_srli_epi32(v3, 2), mask_3), 4),
+                    ),
+                    c32,
+                );
+                let q3 = _mm256_sub_epi32(
+                    _mm256_or_si256(
+                        _mm256_srli_epi32(v1, 4),
+                        _mm256_slli_epi32(_mm256_and_si256(_mm256_srli_epi32(v3, 4), mask_3), 4),
+                    ),
+                    c32,
+                );
+                let q4 = _mm256_sub_epi32(
+                    _mm256_or_si256(
+                        _mm256_srli_epi32(v2, 4),
+                        _mm256_slli_epi32(_mm256_and_si256(_mm256_srli_epi32(v3, 6), mask_3), 4),
+                    ),
+                    c32,
+                );
+
+                let is = l / 16;
+                let s0 = _mm256_set1_ps(d * *sc_n.add(is) as f32);
+                let s2 = _mm256_set1_ps(d * *sc_n.add(is + 2) as f32);
+                let s4 = _mm256_set1_ps(d * *sc_n.add(is + 4) as f32);
+                let s6 = _mm256_set1_ps(d * *sc_n.add(is + 6) as f32);
+
+                acc = _mm256_fmadd_ps(
+                    _mm256_mul_ps(_mm256_cvtepi32_ps(q1), s0),
+                    _mm256_loadu_ps(xb.add(l)),
+                    acc,
+                );
+                acc = _mm256_fmadd_ps(
+                    _mm256_mul_ps(_mm256_cvtepi32_ps(q2), s2),
+                    _mm256_loadu_ps(xb.add(l + 32)),
+                    acc,
+                );
+                acc = _mm256_fmadd_ps(
+                    _mm256_mul_ps(_mm256_cvtepi32_ps(q3), s4),
+                    _mm256_loadu_ps(xb.add(l + 64)),
+                    acc,
+                );
+                acc = _mm256_fmadd_ps(
+                    _mm256_mul_ps(_mm256_cvtepi32_ps(q4), s6),
+                    _mm256_loadu_ps(xb.add(l + 96)),
+                    acc,
+                );
+            }
+        }
+        xi += 256;
+    }
+
+    let hi = _mm256_extractf128_ps(acc, 1);
+    let lo = _mm256_castps256_ps128(acc);
+    let mut s128 = _mm_add_ps(lo, hi);
+    s128 = _mm_add_ps(s128, _mm_movehdup_ps(s128));
+    s128 = _mm_add_ss(s128, _mm_movehl_ps(s128, s128));
+    _mm_cvtss_f32(s128)
+}
+
 /// AVX2 版 Q4_K 行点积。
 ///
 /// 内层一次处理 8 个权重:8 字节 → 8 个 i32 → 取低/高半字节 → 转 f32 →
@@ -110,6 +213,26 @@ unsafe fn dot_q4k_row_avx2(row: &[u8], x: &[f32]) -> f32 {
     s128 = _mm_add_ps(s128, _mm_movehdup_ps(s128));
     s128 = _mm_add_ss(s128, _mm_movehl_ps(s128, s128));
     _mm_cvtss_f32(s128)
+}
+
+/// Q6_K 的 AVX2 并行外壳。
+#[cfg(target_arch = "x86_64")]
+fn matvec_q6k_avx2(w: &Tensor<'_>, x: &[f32], y: &mut [f32]) -> Result<()> {
+    let row_bytes = w.row_bytes();
+    let k = x.len();
+    if k % 256 != 0 {
+        bail!("列数 {k} 不是 256 的整数倍");
+    }
+    if w.data.len() < y.len() * row_bytes {
+        bail!("量化权重数据不足");
+    }
+    use rayon::prelude::*;
+    let data = w.data;
+    y.par_iter_mut().enumerate().for_each(|(i, o)| {
+        let row = &data[i * row_bytes..(i + 1) * row_bytes];
+        *o = unsafe { dot_q6k_row_avx2(row, x) };
+    });
+    Ok(())
 }
 
 /// Q4_K 的 AVX2 并行外壳。特性在运行时检查过才会进来。
@@ -203,6 +326,8 @@ impl Backend for CpuBackend {
             // Q4_K 占权重的大头,有 AVX2 就走手写内核
             #[cfg(target_arch = "x86_64")]
             DType::Q4K if self.features.avx2 && self.features.fma => matvec_q4k_avx2(w, x, y),
+            #[cfg(target_arch = "x86_64")]
+            DType::Q6K if self.features.avx2 && self.features.fma => matvec_q6k_avx2(w, x, y),
 
             // 其余量化权重:朴素路径(编译器自动向量化)
             DType::Q4K | DType::Q6K | DType::Q8_0 => matvec_quantized_ref(w, x, y),
@@ -488,6 +613,36 @@ mod tests {
             let row = &view.data[r * rb..(r + 1) * rb];
             let want = dot_q4k_row(row, &x);
             let got = unsafe { dot_q4k_row_avx2(row, &x) };
+            let tol = want.abs().max(1.0) * 1e-4;
+            assert!((got - want).abs() < tol, "row {r}: avx2={got} scalar={want}");
+        }
+    }
+
+    /// Q6_K 的 AVX2 内核同样要和标量版一致。
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_q6k_matches_scalar() {
+        if !(std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")) {
+            eprintln!("跳过:CPU 没有 AVX2+FMA");
+            return;
+        }
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("models/Qwen3-0.6B-Q4_K_M.gguf");
+        if !path.exists() {
+            eprintln!("跳过:模型不在");
+            return;
+        }
+        let g = crate::gguf::GgufFile::open(&path).unwrap();
+        let spec = crate::tensor::TensorSpec::from_gguf(&g, "token_embd.weight").unwrap();
+        let view = spec.view(g.data()).unwrap();
+        let k = view.cols();
+        let rb = view.row_bytes();
+        let x: Vec<f32> = (0..k).map(|i| ((i % 11) as f32 - 5.0) * 0.05).collect();
+
+        for r in [0usize, 1, 12345, 151935] {
+            let row = &view.data[r * rb..(r + 1) * rb];
+            let want = dot_q6k_row(row, &x);
+            let got = unsafe { dot_q6k_row_avx2(row, &x) };
             let tol = want.abs().max(1.0) * 1e-4;
             assert!((got - want).abs() < tol, "row {r}: avx2={got} scalar={want}");
         }

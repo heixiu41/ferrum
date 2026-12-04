@@ -51,6 +51,9 @@ enum Cmd {
         /// 上下文长度上限
         #[arg(long, default_value_t = 4096)]
         ctx: usize,
+        /// 用 Qwen3 的 chat template 包裹提示词(Qwen3 是 instruct 模型,强烈建议开)
+        #[arg(long)]
+        chat: bool,
     },
 }
 
@@ -72,6 +75,7 @@ fn main() -> Result<()> {
             max_tokens,
             temperature,
             ctx,
+            chat,
         } => {
             println!("加载模型:{}", model.display());
             let backend = Box::new(CpuBackend::new());
@@ -98,6 +102,16 @@ fn main() -> Result<()> {
                     temperature,
                     ..Default::default()
                 }
+            };
+
+            // Qwen3 的 chat template。`<think></think>` 是空的,等于关掉思维链 ——
+            // Qwen3 默认会先输出一大段推理,0.6B 模型上那通常是噪音。
+            let prompt = if chat {
+                format!(
+                    "<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                )
+            } else {
+                prompt
             };
 
             println!("--- prompt ---\n{prompt}\n--- output ---");

@@ -35,8 +35,8 @@ cargo run --release -- doctor
 # 3. 看看 GGUF 里有什么(M1 做完后可用)
 cargo run --release -- info models\Qwen3-0.6B-Q4_K_M.gguf
 
-# 4. 生成(M5 做完后可用)
-cargo run --release -- run models\Qwen3-0.6B-Q4_K_M.gguf -p "你好"
+# 4. 生成(Qwen3 是 instruct 模型,加 --chat 才正常回答)
+cargo run --release -- run models\Qwen3-0.6B-Q4_K_M.gguf --chat -p "请用一句话介绍你自己"
 ```
 
 模型已经下到 `models\Qwen3-0.6B-Q4_K_M.gguf`(实际链接到 `D:\models\`,不占 C 盘)。
