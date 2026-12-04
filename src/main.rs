@@ -9,7 +9,7 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use ferrum::backend::cpu::CpuBackend;
-use ferrum::backend::Backend;
+use ferrum::backend::{Backend, BackendKind};
 use ferrum::engine::{Engine, GenOptions};
 use ferrum::gguf::GgufFile;
 use ferrum::sampler::SamplingParams;
@@ -45,6 +45,9 @@ enum Cmd {
         /// 上下文长度上限
         #[arg(long, default_value_t = 4096)]
         ctx: usize,
+        /// 后端:cpu 或 cuda
+        #[arg(long, default_value = "cpu")]
+        backend: String,
     },
     /// 加载模型并生成文本
     Run {
@@ -65,6 +68,9 @@ enum Cmd {
         /// 用 Qwen3 的 chat template 包裹提示词(Qwen3 是 instruct 模型,强烈建议开)
         #[arg(long)]
         chat: bool,
+        /// 后端:cpu 或 cuda
+        #[arg(long, default_value = "cpu")]
+        backend: String,
     },
 }
 
@@ -80,9 +86,10 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Serve { model, port, ctx } => {
+        Cmd::Serve { model, port, ctx, backend } => {
+            let kind = BackendKind::from_name(&backend)?;
             let rt = tokio::runtime::Runtime::new()?;
-            rt.block_on(ferrum::server::serve(model, ctx, port))
+            rt.block_on(ferrum::server::serve(model, ctx, port, kind))
         }
         Cmd::Run {
             model,
@@ -91,9 +98,10 @@ fn main() -> Result<()> {
             temperature,
             ctx,
             chat,
+            backend,
         } => {
             println!("加载模型:{}", model.display());
-            let backend = Box::new(CpuBackend::new());
+            let backend = BackendKind::from_name(&backend)?.create()?;
             println!("后端:{}", backend.name());
             let loaded = ferrum::model::Model::load(&model, backend, ctx)?;
             println!(

@@ -12,7 +12,6 @@
 //! 2. **流式输出要处理半个汉字**:一个 token 的字节可能不是合法 UTF-8,
 //!    必须先缓冲到能解出完整字符再发,见 [`Utf8Chunker`]。
 
-use crate::backend::cpu::CpuBackend;
 use crate::engine::{Engine, GenOptions};
 use crate::sampler::SamplingParams;
 use axum::{
@@ -98,9 +97,15 @@ impl Utf8Chunker {
     }
 }
 
-pub async fn serve(model: PathBuf, ctx: usize, port: u16) -> anyhow::Result<()> {
+pub async fn serve(
+    model: PathBuf,
+    ctx: usize,
+    port: u16,
+    kind: crate::backend::BackendKind,
+) -> anyhow::Result<()> {
     println!("加载模型:{}", model.display());
-    let backend = Box::new(CpuBackend::new());
+    let backend = kind.create()?;
+    println!("后端:{}", backend.name());
     let engine = Engine::load(&model, backend, ctx)?;
     let model_id = model
         .file_stem()
